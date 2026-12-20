@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Volet</title>
+<style>
+:root{--blue:#2B7FFF;--green:#00C951;--bg:#0f1115;--card:#1a1d23;--txt:#e8eaed;--mute:#8b9099}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;padding:18px 16px 40px;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt)}
+h1{font-size:20px;margin:0 0 14px}
+.card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:14px}
+.row{display:flex;gap:10px}
+button{flex:1;border:0;border-radius:14px;padding:18px 10px;font-size:17px;font-weight:600;color:#fff;background:#2a2d33}
+button:active{opacity:.7}
+button:disabled{opacity:.35}
+.up{background:var(--blue)}.down{background:var(--green)}.stop{background:#555}
+.big button{padding:26px 10px;font-size:19px}
+#etat{font-size:15px}
+#detail{font-size:12px;color:var(--mute);margin-top:4px}
+.jauge{height:10px;background:#2a2d33;border-radius:6px;overflow:hidden;margin-top:12px}
+.jauge div{height:100%;width:0;background:var(--blue);transition:width .4s}
+input[type=range]{width:100%;margin:14px 0 10px}
+input[type=password],input[type=text]{width:100%;padding:12px;border-radius:10px;border:1px solid #333;background:#111;color:var(--txt);font-size:16px}
+label{font-size:13px;color:var(--mute)}
+details summary{cursor:pointer;color:var(--mute);font-size:14px}
+#journal{font:11px ui-monospace,monospace;color:var(--mute);max-height:140px;overflow:auto;white-space:pre-wrap;margin-top:10px}
+.point{display:inline-block;width:9px;height:9px;border-radius:50%;background:#c0392b;margin-right:6px}
+.point.ok{background:var(--green)}
+</style>
+</head>
+<body>
+<h1>Volet</h1>
+
+<div class="card">
+  <div class="row" style="align-items:center">
+    <div style="flex:2"><span id="pt" class="point"></span><span id="cx">Deconnecte</span></div>
+    <button id="btnCx" class="up" style="flex:1;padding:12px">Connecter</button>
+  </div>
+</div>
+
+<div class="card">
+  <div id="etat">Etat : --</div>
+  <div id="detail"></div>
+  <div class="jauge"><div id="jg"></div></div>
+</div>
+
+<div class="card big">
+  <div class="row"><button class="up ctl" data-o="M">Monter</button></div>
+  <div class="row" style="margin-top:10px"><button class="stop ctl" data-o="S">Stop</button></div>
+  <div class="row" style="margin-top:10px"><button class="down ctl" data-o="D">Descendre</button></div>
+</div>
+
+<div class="card">
+  <label>Position cible : <b id="vpct">50</b> % ferme</label>
+  <input type="range" id="pct" min="0" max="100" step="5" value="50">
+  <div class="row">
+    <button class="ctl" id="btnAller">Aller</button>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button class="ctl" data-o="P25">25 %</button>
+    <button class="ctl" data-o="P50">50 %</button>
+    <button class="ctl" data-o="P75">75 %</button>
+  </div>
+</div>
+
+<div class="card">
+  <details>
+    <summary>Reglages et calibration</summary>
+    <div style="margin-top:12px">
+      <label>Code d'acces (enregistre sur ce telephone uniquement)</label>
+      <input type="password" id="code" inputmode="numeric" placeholder="ex. 4821">
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="ctl" data-o="O">Origine (butee haute)</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="ctl" id="btnBas">Definir bas</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="ctl" data-o="?">Rafraichir l'etat</button>
+    </div>
+    <div id="journal"></div>
+  </details>
+</div>
+
+<script>
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RX  = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // telephone -> ESP32
+const TX  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // ESP32 -> telephone
+const $ = id => document.getElementById(id);
+let dev = null, rx = null, tampon = '';
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+// Stockage local du code (try/catch : certains navigateurs le refusent)
+function lireCode(){ try{ return localStorage.getItem('voletCode') || ''; }catch(e){ return ''; } }
+function ecrireCode(v){ try{ localStorage.setItem('voletCode', v); }catch(e){} }
+$('code').value = lireCode();
+$('code').addEventListener('change', e => ecrireCode(e.target.value.trim()));
+
+function log(t){ const j=$('journal'); j.textContent = (t+'\n'+j.textContent).slice(0,3000); }
+
+function majConnexion(ok){
+  $('pt').classList.toggle('ok', ok);
+  $('cx').textContent = ok ? (dev && dev.name ? dev.name : 'Connecte') : 'Deconnecte';
+  $('btnCx').textContent = ok ? 'Deconnecter' : 'Connecter';
+  document.querySelectorAll('.ctl').forEach(b => b.disabled = !ok);
+}
+majConnexion(false);
+
+// Message de l'ESP32 : "etat | ferme 35% | pos 4000"
+function traiterLigne(l){
+  l = l.trim(); if(!l) return;
+  log('< '+l);
+  const morceaux = l.split('|').map(s=>s.trim());
+  $('etat').textContent = 'Etat : ' + morceaux[0];
+  $('detail').textContent = morceaux.slice(1).join('  ·  ');
+  const m = l.match(/ferme\s+(\d+)%/);
+  if (m) $('jg').style.width = m[1] + '%';
+}
+
+function surNotification(ev){
+  tampon += dec.decode(ev.target.value);
+  let i;
+  while ((i = tampon.indexOf('\n')) >= 0){ traiterLigne(tampon.slice(0,i)); tampon = tampon.slice(i+1); }
+}
+
+async function connecter(){
+  if (!navigator.bluetooth){ alert("Bluetooth web indisponible : ouvre cette page dans Bluefy."); return; }
+  try{
+    dev = await navigator.bluetooth.requestDevice({ filters:[{namePrefix:'Volet'}], optionalServices:[NUS] });
+    dev.addEventListener('gattserverdisconnected', () => { rx = null; majConnexion(false); log('deconnecte'); });
+    const srv = await dev.gatt.connect();
+    const svc = await srv.getPrimaryService(NUS);
+    rx = await svc.getCharacteristic(RX);
+    const tx = await svc.getCharacteristic(TX);
+    await tx.startNotifications();
+    tx.addEventListener('characteristicvaluechanged', surNotification);
+    majConnexion(true);
+    log('connecte a '+dev.name);
+    envoyer('?');
+  }catch(e){ log('erreur : '+e.message); majConnexion(false); }
+}
+
+async function envoyer(ordre){
+  if (!rx) return;
+  const code = $('code').value.trim();
+  if (!code){ alert("Renseigne d'abord le code d'acces dans Reglages."); $('code').focus(); return; }
+  const txt = code + ' ' + ordre + '\n';
+  try{
+    if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(enc.encode(txt));
+    else await rx.writeValue(enc.encode(txt));
+    log('> '+ordre);
+  }catch(e){ log('envoi impossible : '+e.message); }
+}
+
+$('btnCx').onclick = () => { if (dev && dev.gatt.connected) dev.gatt.disconnect(); else connecter(); };
+document.querySelectorAll('.ctl[data-o]').forEach(b => b.onclick = () => envoyer(b.dataset.o));
+$('pct').oninput = e => $('vpct').textContent = e.target.value;
+$('btnAller').onclick = () => envoyer('P' + $('pct').value);
+$('btnBas').onclick = () => { if (confirm('La position actuelle devient le bas ?')) envoyer('B'); };
+</script>
+</body>
+</html>
